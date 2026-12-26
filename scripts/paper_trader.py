@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Stack_FBS 模擬投資人 — GitHub Actions 版
-流程：fetch paper-feed + TWSE/TPEx 收盤價 → Claude API 做裁量決策（回 JSON）
+流程：向 App 讀 paper-feed 和收盤價 → Claude API 做裁量決策（回 JSON）
      → 程式驗算並套用（手續費/稅/鐵律）→ 更新 ledger.json / JOURNAL.md → 由 App 送 Telegram 通知
 金額計算一律由程式執行，Claude 只負責「決策與理由」。不構成投資建議。
 """
@@ -71,64 +71,35 @@ def _num(s):
         return None
 
 
-def fetch_twse_closes():
-    """回傳 (closes: {code: close}, is_today: bool)。主來源 MI_INDEX，備援 STOCK_DAY_ALL。"""
-    log("抓取 TWSE 收盤 (MI_INDEX) …")
-    url = f"https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={TODAY:%Y%m%d}&type=ALLBUT0999&response=json"
-    raw = http_get(url)
-    closes = {}
-    if raw:
-        try:
-            data = json.loads(raw)
-            for tbl in data.get("tables", []):
-                fields = tbl.get("fields") or []
-                if "證券代號" in fields and "收盤價" in fields:
-                    i_code, i_close = fields.index("證券代號"), fields.index("收盤價")
-                    for row in tbl.get("data", []):
-                        c = _num(row[i_close])
-                        if c is not None:
-                            closes[str(row[i_code]).strip()] = c
-        except Exception as e:  # noqa: BLE001
-            log(f"  MI_INDEX 解析失敗: {e}")
-    if closes:
-        log(f"  TWSE 當日收盤 {len(closes)} 檔")
-        return closes, True
-    log("  MI_INDEX 無資料（休市或未產出），改試 STOCK_DAY_ALL 備援…")
-    raw = http_get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
-    if raw:
-        try:
-            rows = json.loads(raw)
-            d0 = rows[0].get("Date", "") if rows else ""
-            is_today = d0 == f"{TODAY:%Y%m%d}"
-            for r in rows:
-                c = _num(r.get("ClosingPrice"))
-                if c is not None:
-                    closes[str(r.get("Code", "")).strip()] = c
-            log(f"  備援 {len(closes)} 檔，資料日 {d0}（{'今日' if is_today else '非今日'}）")
-            return closes, is_today
-        except Exception as e:  # noqa: BLE001
-            log(f"  備援解析失敗: {e}")
-    return {}, False
+def fetch_closes():
+    """回傳 (收盤價 {代號: 價格}, 是不是今天的)。上市＋上櫃最近一個交易日的，都由 App 提供。
+    證交所和櫃買中心的網站不准用程式讀；官方的開放資料可以，但上市的要隔天清晨才更新，所以只當備用。"""
+    log("向 App 讀收盤價 …")
+    try:
+        got = app_request("/api/tw-closes")
+        closes, day = got["closes"], got["date"]
+    except Exception as e:  # noqa: BLE001
+        log(f"  讀不到（{type(e).__name__} {getattr(e, 'code', '')}），改用開放資料 …")
+        closes, day = fetch_open_data()
+    log(f"  {len(closes)} 檔，資料日 {day or '無'}（{'今日' if day == str(TODAY) else '非今日'}）")
+    return closes, day == str(TODAY)
 
 
-def fetch_tpex_closes():
-    log("抓取 TPEx 收盤 …")
-    raw = http_get("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
-    closes, is_today = {}, False
-    if raw:
+def fetch_open_data():
+    """證交所、櫃買中心的開放資料，只有最新一天。兩邊日期不同時只用新的，不把不同天的價格混在一起。"""
+    feeds = []
+    for url, code, price in (
+            ("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", "Code", "ClosingPrice"),
+            ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes", "SecuritiesCompanyCode", "Close")):
         try:
-            rows = json.loads(raw)
-            roc_today = f"{TODAY.year - 1911}{TODAY:%m%d}"
-            d0 = str(rows[0].get("Date", "")) if rows else ""
-            is_today = d0 == roc_today
-            for r in rows:
-                c = _num(r.get("Close"))
-                if c is not None:
-                    closes[str(r.get("SecuritiesCompanyCode", "")).strip()] = c
-            log(f"  TPEx {len(closes)} 檔，資料日 {d0}（{'今日' if is_today else '非今日'}）")
-        except Exception as e:  # noqa: BLE001
-            log(f"  TPEx 解析失敗: {e}")
-    return closes, is_today
+            rows = json.loads(http_get(url) or "[]")
+            roc = rows[0]["Date"]
+            feeds.append((f"{int(roc[:-4]) + 1911}-{roc[-4:-2]}-{roc[-2:]}",
+                          {r[code].strip(): c for r in rows if (c := _num(r[price])) is not None}))
+        except (ValueError, KeyError, IndexError) as e:
+            log(f"  開放資料讀取失敗：{type(e).__name__}")
+    day = max((d for d, _ in feeds), default="")
+    return {s: c for d, x in feeds if d == day for s, c in x.items()}, day
 
 
 # ---------- 費用計算 ----------
@@ -162,14 +133,10 @@ def dedupe_watchpool(items):
     return out
 
 
-def get_close(sym, twse, tpex):
-    return twse.get(sym) if sym in twse else tpex.get(sym)
-
-
-def review_positions(positions, twse, tpex):
+def review_positions(positions, closes):
     out = []
     for p in positions:
-        close = get_close(p["symbol"], twse, tpex)
+        close = closes.get(p["symbol"])
         r = {"symbol": p["symbol"], "name": p.get("name"), "close": close}
         if close:
             fee, tax = sell_costs(close * p["shares"])
@@ -286,7 +253,7 @@ def build_prompt(mode, ledger, reviews, wp_items, gate, scan_results, state_md, 
     return "\n".join(parts)
 
 
-def apply_decisions(decision, ledger, reviews, wp_items, scan_results, twse, tpex, mode):
+def apply_decisions(decision, ledger, reviews, wp_items, scan_results, closes, mode):
     """回傳 (exit_lines, entry_lines, warnings)；直接修改 ledger。"""
     warnings, exit_lines, entry_lines = [], [], []
     rev_by_sym = {r["symbol"]: r for r in reviews}
@@ -351,7 +318,7 @@ def apply_decisions(decision, ledger, reviews, wp_items, scan_results, twse, tpe
         if e.get("system") == "A" and sym not in scan_syms:
             warnings.append(f"{sym} 不在系統A推薦名單，拒絕")
             continue
-        price = _num(e.get("entry_price")) or get_close(sym, twse, tpex)
+        price = _num(e.get("entry_price")) or closes.get(sym)
         if not price:
             warnings.append(f"{sym} 無進場價，拒絕")
             continue
@@ -385,7 +352,7 @@ def apply_decisions(decision, ledger, reviews, wp_items, scan_results, twse, tpe
     return exit_lines, entry_lines, warnings
 
 
-def render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, warnings, twse, tpex):
+def render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, warnings):
     mv_total = 0.0
     hold_lines = []
     rev_by_sym = {r["symbol"]: r for r in reviews}
@@ -426,29 +393,36 @@ def append_journal(text):
         f.write("\n" + text + "\n")
 
 
-def push_tg(text):
-    """請 App 送 Telegram。GitHub 會替這次執行簽發短期憑證，App 核對是這個 repo 的正式版才送，
+def app_request(path, body=None):
+    """向 App 讀資料；有 body 就是送資料。GitHub 會替這次執行簽發短期憑證，App 核對是這個 repo 的正式版才回應，
     所以這個公開的 repo 不用放任何 token。"""
-    url, key = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-    if not url or not key:
+    url, key = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"], os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    req = urllib.request.Request(f"{url}&audience=hsin-trading-stackapp", headers={"Authorization": f"bearer {key}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        token = json.load(r)["value"]
+    req = urllib.request.Request(
+        APP_URL + path, data=json.dumps(body).encode() if body else None,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        return json.load(r)
+
+
+def push_tg(text):
+    """請 App 送 Telegram"""
+    if "ACTIONS_ID_TOKEN_REQUEST_URL" not in os.environ:
         log("不是在 GitHub Actions 執行，跳過通知")
         return
     try:
-        req = urllib.request.Request(f"{url}&audience=hsin-trading-stackapp", headers={"Authorization": f"bearer {key}"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            token = json.load(r)["value"]
-        req = urllib.request.Request(
-            f"{APP_URL}/api/notify", data=json.dumps({"text": text[:4000]}).encode(), method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            log(f"Telegram 通知已送出（{r.status}）")
+        app_request("/api/notify", {"text": text[:4000]})
+        log("Telegram 通知已送出")
     except Exception as e:  # noqa: BLE001
         log(f"Telegram 通知沒有送出（不影響帳本）：{type(e).__name__} {getattr(e, 'code', '')}")
 
 
 def main():
-    if "--test-notify" in sys.argv:
-        push_tg("✅ 測試：每日模擬交易的通知改由 Telegram 送出了")
+    if "--test" in sys.argv:
+        got = app_request("/api/tw-closes")
+        push_tg(f"✅ 測試：每日模擬交易讀得到 App 的收盤價，{got['date']}，{len(got['closes']):,} 檔")
         return
     log(f"=== 模擬投資人 {TODAY} ===")
     with open(LEDGER_PATH, encoding="utf-8") as f:
@@ -457,9 +431,7 @@ def main():
         journal_tail = f.read()
 
     feed = fetch_feed()
-    twse, twse_today = fetch_twse_closes()
-    tpex, tpex_today = fetch_tpex_closes()
-    prices_today = twse_today or tpex_today
+    closes, prices_today = fetch_closes()
 
     scan = (feed or {}).get("latest_scan") or {}
     feed_fresh = bool(feed) and parse_dt(scan.get("scanned_at")) == TODAY
@@ -473,6 +445,10 @@ def main():
             json.dump(ledger, f, ensure_ascii=False, indent=2)
         return
 
+    if not prices_today:
+        log("⚠️ 收盤價不是今天的，不拿來判斷出場")
+        closes = {}
+
     mode = "full" if feed_fresh else "risk_only"
     if mode == "risk_only":
         log("⚠️ feed 非今日但有收盤價 → 僅做持倉風控（可能 app 掃描異常）")
@@ -481,7 +457,7 @@ def main():
     wp_items = dedupe_watchpool(wp.get("results") or [])
     gate = wp.get("gate") or {}
     scan_results = scan.get("results") or []
-    reviews = review_positions(ledger["positions"], twse, tpex)
+    reviews = review_positions(ledger["positions"], closes)
     log(f"持倉 {len(ledger['positions'])} 檔檢視完成；準備池 {len(wp_items)} 筆（去重後）")
 
     rules_only = os.environ.get("RULES_ONLY") == "1" or not os.environ.get("ANTHROPIC_API_KEY")
@@ -501,9 +477,9 @@ def main():
             decision["gate_text"] = f"（Claude 失敗退回規則守門：{type(e).__name__}）"
 
     exit_lines, entry_lines, warnings = apply_decisions(
-        decision, ledger, reviews, wp_items, scan_results, twse, tpex, mode)
+        decision, ledger, reviews, wp_items, scan_results, closes, mode)
     entry_text, mv_total = render_journal(
-        mode, decision, ledger, reviews, exit_lines, entry_lines, warnings, twse, tpex)
+        mode, decision, ledger, reviews, exit_lines, entry_lines, warnings)
     append_journal(entry_text)
 
     ledger["state"]["last_run"] = (f"{TODAY} GHA {mode}：出場{len(exit_lines)}/進場{len(entry_lines)}，"

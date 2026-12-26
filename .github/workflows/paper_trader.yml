@@ -6,14 +6,14 @@ on:
     - cron: '40 7 * * 1-5'
   workflow_dispatch:      # 手動測試用
     inputs:
-      test_notify:
-        description: 只送一則測試通知，不動帳本
+      test:
+        description: 只試讀收盤價、送一則測試通知，不動帳本
         type: boolean
         default: false
 
 permissions:
   contents: write
-  id-token: write      # 向 App 證明是這個 repo，由 App 送 Telegram 通知
+  id-token: write      # 向 App 證明是這個 repo，才能讀收盤價和送 Telegram 通知
 
 concurrency:
   group: paper-trader
@@ -40,7 +40,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           RULES_ONLY: ${{ vars.RULES_ONLY }}
           PAPER_TRADER_MODEL: ${{ vars.PAPER_TRADER_MODEL }}
-        run: python scripts/paper_trader.py ${{ inputs.test_notify && '--test-notify' || '' }}
+        run: python scripts/paper_trader.py ${{ inputs.test && '--test' || '' }}
 
       - name: Commit results
         run: |
