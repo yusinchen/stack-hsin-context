@@ -76,6 +76,7 @@
   "state": {
     "paused_until": null,
     "last_run": "2026-12-25 GHA rules_only：出場0/進場0，現金 31,091",
-    "waiting_deploy": false
+    "waiting_deploy": false,
+    "last_day": "2026-12-24"
   }
 }

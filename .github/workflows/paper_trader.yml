@@ -2,12 +2,15 @@ name: paper-trader-daily
 
 on:
   schedule:
-    # 台灣時間 15:40（UTC+8，台灣無日光節約）；避開 15:00/15:05 掃描與 GitHub cron 延遲
-    - cron: '40 7 * * 1-5'
-  workflow_dispatch:      # 手動測試用
+    # 同一個交易日只會處理一次。GitHub 的排程常晚 3–10 小時，所以排四次，有一次在隔天開盤前跑到就好
+    - cron: '40 7 * * 1-5'      # 台灣 15:40，App 15:05 的掃描已經好了
+    - cron: '40 11 * * 1-5'     # 19:40
+    - cron: '40 15 * * 1-5'     # 23:40
+    - cron: '40 21 * * 1-5'     # 隔天 05:40，這時證交所的開放資料也更新了
+  workflow_dispatch:
     inputs:
       test:
-        description: 只試讀收盤價、送一則測試通知，不動帳本
+        description: 試跑：用最近一個交易日的資料完整跑一次，只送通知，不記帳
         type: boolean
         default: false
 
@@ -26,21 +29,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install deps
-        run: pip install anthropic
+      - uses: astral-sh/setup-uv@v6
 
       - name: Run paper trader
         env:
-          # 不設 ANTHROPIC_API_KEY = 免費「規則守門」模式（只做停損/停利/到期出場）
-          # 進場裁量改由手機版 Claude 專案執行（見 mobile_project_instructions.md）
+          # Claude API 金鑰（Settings → Secrets and variables → Actions）。沒有的話只檢查停損、停利和到期
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          RULES_ONLY: ${{ vars.RULES_ONLY }}
-          PAPER_TRADER_MODEL: ${{ vars.PAPER_TRADER_MODEL }}
-        run: python scripts/paper_trader.py ${{ inputs.test && '--test' || '' }}
+        run: uv run scripts/paper_trader.py ${{ inputs.test && '--test' || '' }}
 
       - name: Commit results
         run: |
