@@ -4,10 +4,16 @@ on:
   schedule:
     # 台灣時間 15:40（UTC+8，台灣無日光節約）；避開 15:00/15:05 掃描與 GitHub cron 延遲
     - cron: '40 7 * * 1-5'
-  workflow_dispatch: {}   # 手動測試用
+  workflow_dispatch:      # 手動測試用
+    inputs:
+      test_notify:
+        description: 只送一則測試通知，不動帳本
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  id-token: write      # 向 App 證明是這個 repo，由 App 送 Telegram 通知
 
 concurrency:
   group: paper-trader
@@ -33,10 +39,8 @@ jobs:
           # 進場裁量改由手機版 Claude 專案執行（見 mobile_project_instructions.md）
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           RULES_ONLY: ${{ vars.RULES_ONLY }}
-          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
           PAPER_TRADER_MODEL: ${{ vars.PAPER_TRADER_MODEL }}
-        run: python scripts/paper_trader.py
+        run: python scripts/paper_trader.py ${{ inputs.test_notify && '--test-notify' || '' }}
 
       - name: Commit results
         run: |

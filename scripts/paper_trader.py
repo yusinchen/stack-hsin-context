@@ -3,7 +3,7 @@
 """
 Stack_FBS 模擬投資人 — GitHub Actions 版
 流程：fetch paper-feed + TWSE/TPEx 收盤價 → Claude API 做裁量決策（回 JSON）
-     → 程式驗算並套用（手續費/稅/鐵律）→ 更新 ledger.json / JOURNAL.md → LINE 推播（選配）
+     → 程式驗算並套用（手續費/稅/鐵律）→ 更新 ledger.json / JOURNAL.md → 由 App 送 Telegram 通知
 金額計算一律由程式執行，Claude 只負責「決策與理由」。不構成投資建議。
 """
 import json
@@ -21,7 +21,8 @@ TZ = ZoneInfo("Asia/Taipei")
 NOW = datetime.now(TZ)
 TODAY = NOW.date()
 
-FEED_URL = os.environ.get("FEED_URL", "https://hsin-trading-stackapp.fly.dev/api/public/paper-feed")
+APP_URL = "https://hsin-trading-stackapp.fly.dev"
+FEED_URL = os.environ.get("FEED_URL", f"{APP_URL}/api/public/paper-feed")
 STATE_MD_URL = "https://raw.githubusercontent.com/yusinchen/stack-hsin-context/main/project-state.md"
 MODEL = os.environ.get("PAPER_TRADER_MODEL") or "claude-sonnet-5"
 LEDGER_PATH = "paper_trading/ledger.json"
@@ -207,7 +208,7 @@ def rules_decision(reviews):
         holdings.append({"symbol": r["symbol"], "action": act, "reason_md": why})
     return {"gate_text": "（規則守門模式，不判 gate）", "holdings": holdings, "entries": [],
             "no_entry_reason_md": "規則守門模式只做出場風控；進場裁量由手機版 Claude 專案執行。",
-            "line_summary": "規則守門：停損/停利/到期檢查完成。"}
+            "summary": "規則守門：停損/停利/到期檢查完成。"}
 
 
 def call_claude(prompt):
@@ -276,7 +277,7 @@ def build_prompt(mode, ledger, reviews, wp_items, gate, scan_results, state_md, 
               "amount_twd": 0, "stop_loss": 0.0, "take_profit_low": 0.0, "take_profit_high": 0.0,
               "expiry_date": "YYYY-MM-DD", "note": "劇本備註", "reason_md": "進場理由"}],
  "no_entry_reason_md": "若 entries 為空，說明為什麼不進場（重點欄位）",
- "line_summary": "給 LINE 的 2-3 行摘要（不含帳本數字，程式會補）"
+ "summary": "通知用的 2-3 行摘要（不含帳本數字，程式會補）"
 }''',
         "",
         "硬性規則：reviews 中 expired=true 的持倉 action 必須為 exit；stop_hit=true 應出場（除非有極強理由並說明）；"
@@ -425,23 +426,30 @@ def append_journal(text):
         f.write("\n" + text + "\n")
 
 
-def push_line(text):
-    token, uid = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN"), os.environ.get("LINE_USER_ID")
-    if not token or not uid:
-        log("LINE secrets 未設定，跳過推播")
+def push_tg(text):
+    """請 App 送 Telegram。GitHub 會替這次執行簽發短期憑證，App 核對是這個 repo 的正式版才送，
+    所以這個公開的 repo 不用放任何 token。"""
+    url, key = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if not url or not key:
+        log("不是在 GitHub Actions 執行，跳過通知")
         return
-    body = json.dumps({"to": uid, "messages": [{"type": "text", "text": text[:4900]}]}).encode()
-    req = urllib.request.Request(
-        "https://api.line.me/v2/bot/message/push", data=body, method="POST",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            log(f"LINE 推播完成（{r.status}）")
+        req = urllib.request.Request(f"{url}&audience=hsin-trading-stackapp", headers={"Authorization": f"bearer {key}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            token = json.load(r)["value"]
+        req = urllib.request.Request(
+            f"{APP_URL}/api/notify", data=json.dumps({"text": text[:4000]}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            log(f"Telegram 通知已送出（{r.status}）")
     except Exception as e:  # noqa: BLE001
-        log(f"LINE 推播失敗（不阻斷）：{e}")
+        log(f"Telegram 通知沒有送出（不影響帳本）：{type(e).__name__} {getattr(e, 'code', '')}")
 
 
 def main():
+    if "--test-notify" in sys.argv:
+        push_tg("✅ 測試：每日模擬交易的通知改由 Telegram 送出了")
+        return
     log(f"=== 模擬投資人 {TODAY} ===")
     with open(LEDGER_PATH, encoding="utf-8") as f:
         ledger = json.load(f)
@@ -504,10 +512,10 @@ def main():
         json.dump(ledger, f, ensure_ascii=False, indent=2)
 
     st = ledger["stats"]
-    line_msg = (f"📒 模擬投資人 {TODAY:%m/%d}\n{decision.get('line_summary','')}\n"
-                f"帳本：現金 {ledger['cash']:,.0f}／持倉市值 {mv_total:,.0f}／"
-                f"已實現 {st.get('realized_pnl_net_twd',0):+,.0f}")
-    push_line(line_msg)
+    message = (f"📒 模擬投資人 {TODAY:%m/%d}\n{decision.get('summary','')}\n"
+               f"帳本：現金 {ledger['cash']:,.0f}／持倉市值 {mv_total:,.0f}／"
+               f"已實現 {st.get('realized_pnl_net_twd',0):+,.0f}")
+    push_tg(message)
     log("=== 完成 ===")
     print(entry_text)
 

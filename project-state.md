@@ -56,7 +56,7 @@
 
 ### 兩階段
 - 階段一【盤後 15:05】準備池掃描：篩即將發動 → 算觸發價/劇本 → 存 watchpool 表。
-- 階段二【盤中 09:00–13:30 每分鐘】突破監測：比對即時報價，突破即推 LINE。
+- 階段二【盤中 09:00–13:30 每分鐘】突破監測：比對即時報價，突破即推 Telegram。
 
 ### 第 0 層 大盤過濾器（任一不滿足 → 不新增準備池）
 加權指數收盤站上 20MA；近 3 日三大法人非連續 3 日淨賣超；當日上市櫃漲停 ≥ 3 家。
@@ -78,7 +78,7 @@
 - 近期修正：整理區寬度 >15% 剔除（趨勢移動非橫盤）；觸發價離現價 >8% 剔除。
 
 ### 第 3 層 盤中突破與出場
-- 突破判定（雙條件）：即時價 ≥ 觸發價 且 今日累積量 > 昨日全日量 × 0.5。觸發→已觸發、推 LINE（當日一次）。
+- 突破判定（雙條件）：即時價 ≥ 觸發價 且 今日累積量 > 昨日全日量 × 0.5。觸發→已觸發、推 Telegram（當日一次）。
 - 收盤確認（13:35）：收盤跌回觸發價下方→假突破；到期未觸發→到期。
 - 移動停損：跌破整理下緣/突破點下方 或 5MA，孰近用孰；上限 -5%。
 - 時間熔斷：滿 10 交易日未觸停利/停損→第10日盤後強制出場。
@@ -94,9 +94,9 @@
 - 平台：Fly.io（nrt）；FastAPI + Uvicorn，Python 3.11；前端單頁 PWA + lightweight-charts。
 - SDK：Fubon Neo v2.2.8；DB：SQLite（scan_results / watchpool / portfolio_snapshot / position_alerts / trade_journal）。
 - FBS API 速率：上限 300/min，保守設 250/min（fubon_client._rate_limit/_safe_call）。
-- 主要檔案：webapp.py、fubon_client.py、templates/index.html、db.py、config.py、scheduler.py、momentum_screener.py（scan_watchpool）、watchpool_monitor.py、line_notify.py、notion_sync.py、market_data.py、signals.py、fee_calculator.py。
+- 主要檔案：webapp.py、fubon_client.py、templates/index.html、db.py、config.py、scheduler.py、momentum_screener.py（scan_watchpool）、watchpool_monitor.py、tg_notify.py、notion_sync.py、market_data.py、signals.py、fee_calculator.py。
 - 排程：盤中掃描 09:30–13:00；盤後完整掃描 15:00；準備池掃描 15:05；盤中突破監測 09:00–13:30/分；收盤確認 13:35；試算表 13:45。
-- LINE：Messaging API push；15:00 系統A、15:05 準備池，每日心跳；盤中突破/持倉警示即時。
+- 通知：Telegram（2026-12-26 起不再用 LINE）；15:00 系統A、15:05 準備池每日通知；盤中突破/持倉警示即時。
 - 部署：fly deploy --remote-only（本機終端，sandbox 無法部署）。
 - 機敏資訊（API Key/憑證/Token）一律存 Fly.io secrets，不進版控、不進本檔。
 
