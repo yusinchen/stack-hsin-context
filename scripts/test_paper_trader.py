@@ -59,7 +59,7 @@ os.mkdir("bin")
 with open("bin/claude", "w", encoding="utf-8") as f:
     f.write(f"#!{sys.executable}\nimport json, os, sys\n"
             "home = os.environ['HOME']\n"
-            "json.dump({'args': sys.argv[1:], 'env': sorted(os.environ), 'prompt': sys.stdin.read()}, open(home + '/asked.json', 'w'))\n"
+            "json.dump({'args': sys.argv[1:], 'env': sorted(os.environ), 'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), 'prompt': sys.stdin.read()}, open(home + '/asked.json', 'w'))\n"
             "print(open(home + '/reply.json').read())\n")
 os.chmod("bin/claude", 0o755)
 os.environ.update(PATH=f"{work}/bin", HOME=work, SECRET="不能傳給 claude")      # PATH 只留這裡，不會跑到真的 claude
@@ -122,6 +122,9 @@ assert "CLAUDE_CODE_OAUTH_TOKEN" in asked()["env"] and not {"SECRET", "CLAUDE_TO
 assert "### 第 2 層 觸發價與劇本" in prompt and "持有名單" not in prompt and "軟體架構" not in prompt and "2026-12-28，已經收盤" in prompt
 run(key="sk-ant-api03-x")
 assert "ANTHROPIC_API_KEY" in asked()["env"] and "CLAUDE_CODE_OAUTH_TOKEN" not in asked()["env"]
+run(key='"sk-ant-oat01-ab\n  cd"\n')           # 貼上時多了引號、被換行切斷
+assert asked()["token"] == "sk-ant-oat01-abcd"
+assert "存的不是 Claude 的憑證" in run(key="AIza-別家的金鑰")[2][0]["problem"] and not asked()
 
 # ── Claude 決定出場或續抱；到期的一定出場 ──
 reply = {"decision": decide(holdings=[{"symbol": "1101", "action": "hold", "reason_md": "理由"}, {"symbol": "2330", "action": "hold", "reason_md": "想再等"}, {"symbol": "6488", "action": "exit", "reason_md": "停利"}])}

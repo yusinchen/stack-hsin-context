@@ -14,6 +14,7 @@ Stack_FBS 模擬投資人 — 在 GitHub Actions 執行（.github/workflows/pape
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -212,10 +213,13 @@ DECISION = _object(         # Claude 要照這個格式回答
 def call_claude(prompt):
     """用 claude -p 問一次，不給它任何工具。憑證是 claude setup-token 產生的（sk-ant-oat 開頭，用訂閱方案的額度），
     或 API 金鑰（sk-ant-api 開頭，另外計費）"""
-    token = os.environ.get("CLAUDE_TOKEN", "").strip()
-    if not token:
+    saved = "".join(os.environ.get("CLAUDE_TOKEN", "").split())     # 從終端機複製時，長的憑證常被換行切斷
+    if not saved:
         raise NoDecision("還沒有設定 Claude 的憑證")
-    name = "CLAUDE_CODE_OAUTH_TOKEN" if token.startswith("sk-ant-oat") else "ANTHROPIC_API_KEY"
+    found = re.search(r"sk-ant-(oat|api)[\w-]+", saved)
+    if not found:
+        raise NoDecision("存的不是 Claude 的憑證，要 sk-ant-oat 或 sk-ant-api 開頭的")
+    token, name = found[0], "CLAUDE_CODE_OAUTH_TOKEN" if found[1] == "oat" else "ANTHROPIC_API_KEY"
     log(f"呼叫 Claude（{MODEL}，用 {name}）…")
     try:
         run = subprocess.run(
