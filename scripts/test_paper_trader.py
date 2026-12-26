@@ -163,6 +163,10 @@ reply = {"decision": decide([entry("4763", "B1")])}
 ledger, journal, msgs = run(args=["--test"], last_day="2026-12-28")
 assert not ledger["positions"] and ledger["cash"] == 60000 and journal == "以前的日誌\n" and "試跑，不記帳" in msgs[0]["text"] and "進場 4763" in msgs[0]["text"]
 
+app["feed"] = {**FEED, "latest_scan": {"scanned_at": "2026-12-25 09:31:00", "results": [{"symbol": "2303"}]}}
+assert "進場 4763" in run(args=["--test"])[2][0]["text"]          # 假日試跑，掃描的日期對不上也要做進場判斷
+app["feed"] = FEED
+
 # ── App 和開放資料都讀不到：不處理，留給下一次 ──
 app["closes"] = None
 try:

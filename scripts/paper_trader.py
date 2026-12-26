@@ -478,7 +478,7 @@ def main():
 
     feed = fetch_feed() or {}
     scan, wp = feed.get("latest_scan") or {}, feed.get("watchpool") or {}
-    mode = "full" if parse_dt(scan.get("scanned_at")) == DAY else "risk_only"
+    mode = "full" if parse_dt(scan.get("scanned_at")) == DAY or test else "risk_only"       # 試跑一定會做進場判斷，掃描不是當天的也沒關係
     if mode == "risk_only":
         log("⚠️ App 沒有這個交易日的掃描結果，只檢查持倉")
     wp_items, scan_results = [] if otc_weak(feed) else dedupe_watchpool(wp.get("results") or []), scan.get("results") or []
