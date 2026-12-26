@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.12"
-# dependencies = ["anthropic==2.25.0", "pydantic>=2"]
-# ///
 """
-Stack_FBS 模擬投資人 — GitHub Actions 版（用 uv run scripts/paper_trader.py 執行）
+Stack_FBS 模擬投資人 — 在 GitHub Actions 執行（.github/workflows/paper_trader.yml）
 
 向 App 讀最近一個交易日的收盤價、掃描結果和準備池 → Claude 判斷進出場 → 程式核對並記帳
 → 更新 ledger.json 和 JOURNAL.md → 由 App 送 Telegram 通知。不構成投資建議。
@@ -12,20 +8,19 @@ Stack_FBS 模擬投資人 — GitHub Actions 版（用 uv run scripts/paper_trad
 - 價格、股數、手續費一律由程式算，Claude 只決定買賣和理由
 - 處理的是「App 有收盤價的最近一個交易日」，不是執行的那一天。GitHub 的排程常晚好幾個小時，過了半夜才跑也沒關係；
   同一個交易日只處理一次，所以一天可以排好幾次
-- 沒有 Claude 金鑰或呼叫失敗時，只檢查停損、停利和到期，並在通知裡說明原因
+- Claude 用 Claude Code 的指令（claude -p）呼叫，憑證可以是訂閱方案的，不一定要付費的 API
+- 沒有憑證或呼叫失敗時，只檢查停損、停利和到期，並在通知裡說明原因
 """
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timedelta
-from typing import Literal
 from zoneinfo import ZoneInfo
-
-from pydantic import BaseModel, Field
 
 TZ = ZoneInfo("Asia/Taipei")
 NOW = datetime.now(TZ)
@@ -191,60 +186,58 @@ def rules_decision(reviews, why):
             "summary": f"⚠️ 沒有做進場判斷：{why}。只檢查了停損、停利和到期。"}
 
 
-class Holding(BaseModel):
-    symbol: str
-    action: Literal["hold", "exit"]
-    reason_md: str = Field(description="續抱或出場的理由，要提到收盤價和停損、停利、劇本的關係")
+def _object(**fields):
+    return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
 
 
-class Entry(BaseModel):
-    symbol: str
-    name: str
-    market: Literal["TWSE", "TPEX"]
-    system: Literal["A", "B1"]
-    amount_twd: int = Field(description="想投入的金額，股數由程式算")
-    stop_loss: float
-    take_profit_low: float
-    take_profit_high: float
-    expiry_date: str = Field(description="最晚出場日 YYYY-MM-DD")
-    note: str = Field(description="之後要注意的劇本重點")
-    reason_md: str = Field(description="進場理由")
+def _text(note):
+    return {"type": "string", "description": note}
 
 
-class Decision(BaseModel):
-    gate_text: str = Field(description="大盤狀況，一句話")
-    holdings: list[Holding]
-    entries: list[Entry]
-    no_entry_reason_md: str = Field(description="沒有進場的理由；有進場就留空白")
-    summary: str = Field(description="通知用的 2 到 3 行摘要，不含帳本數字（程式會補）")
+NUMBER = {"type": "number"}
+DECISION = _object(         # Claude 要照這個格式回答
+    gate_text=_text("大盤狀況，一句話"),
+    holdings={"type": "array", "items": _object(
+        symbol=_text("代號"), action={"enum": ["hold", "exit"]},
+        reason_md=_text("續抱或出場的理由，要提到收盤價和停損、停利、劇本的關係"))},
+    entries={"type": "array", "items": _object(
+        symbol=_text("代號"), name=_text("名稱"), market={"enum": ["TWSE", "TPEX"]}, system={"enum": ["A", "B1"]},
+        amount_twd={"type": "integer", "description": "想投入的金額，股數由程式算"},
+        stop_loss=NUMBER, take_profit_low=NUMBER, take_profit_high=NUMBER,
+        expiry_date=_text("最晚出場日 YYYY-MM-DD"), note=_text("之後要注意的劇本重點"), reason_md=_text("進場理由"))},
+    no_entry_reason_md=_text("沒有進場的理由；有進場就留空白"),
+    summary=_text("通知用的 2 到 3 行摘要，不含持股和帳本數字（程式會補）"))
 
 
 def call_claude(prompt):
-    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if not key:
-        raise NoDecision("還沒有設定 Claude 金鑰")
-    if not key.startswith("sk-ant-api"):
-        raise NoDecision("存的不是 Claude API 金鑰，要 sk-ant-api 開頭的")
-    import anthropic
-    log(f"呼叫 Claude（{MODEL}）…")
+    """用 claude -p 問一次，不給它任何工具。憑證是 claude setup-token 產生的（sk-ant-oat 開頭，用訂閱方案的額度），
+    或 API 金鑰（sk-ant-api 開頭，另外計費）"""
+    token = os.environ.get("CLAUDE_TOKEN", "").strip()
+    if not token:
+        raise NoDecision("還沒有設定 Claude 的憑證")
+    name = "CLAUDE_CODE_OAUTH_TOKEN" if token.startswith("sk-ant-oat") else "ANTHROPIC_API_KEY"
+    log(f"呼叫 Claude（{MODEL}，用 {name}）…")
     try:
-        msg = anthropic.Anthropic(api_key=key, max_retries=5).messages.parse(       # 忙線時會隔幾秒再試
-            model=MODEL, max_tokens=16000, output_format=Decision,
-            system="你是台股波段紙上交易的決策者，這是模擬，不是真的下單。價格、股數和費用由外部程式算，你只負責買賣決定和理由。"
-                   "用繁體中文和台股術語，紅是漲、綠是跌。",
-            messages=[{"role": "user", "content": prompt}])
-    except anthropic.AuthenticationError:
-        raise NoDecision("Claude 金鑰無效")
-    except anthropic.APIStatusError as e:
-        raise NoDecision("Claude API 的額度用完了" if "credit balance" in str(e) else f"Claude 回覆 HTTP {e.status_code}")
-    except anthropic.APIConnectionError:
-        raise NoDecision("連不上 Claude")
-    except (anthropic.APIError, ValueError) as e:       # ValueError 包含回答不符合格式
-        raise NoDecision(f"Claude 的回答讀不出來（{type(e).__name__}）")
-    log(f"  用量：輸入 {msg.usage.input_tokens:,}、輸出 {msg.usage.output_tokens:,} tokens")
-    if msg.stop_reason != "end_turn" or msg.parsed_output is None:
-        raise NoDecision(f"Claude 沒有完整回答（{msg.stop_reason}）")
-    return msg.parsed_output.model_dump()
+        run = subprocess.run(
+            ["claude", "-p", "--model", MODEL, "--tools", "", "--output-format", "json", "--json-schema", json.dumps(DECISION),
+             "--system-prompt", "你是台股波段紙上交易的決策者，這是模擬，不是真的下單。價格、股數和費用由外部程式算，"
+                                "你只負責買賣決定和理由。用繁體中文和台股術語，紅是漲、綠是跌。"],
+            input=prompt, capture_output=True, text=True, timeout=600,
+            env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], name: token})
+        out = json.loads(run.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise NoDecision(f"Claude Code 沒有正常執行（{type(e).__name__}）")
+    if out.get("api_error_status") in (401, 403):
+        raise NoDecision("Claude 的憑證無效或過期")
+    if out.get("is_error") or not out.get("structured_output"):
+        raise NoDecision(f"Claude 沒有完整回答（{str(out.get('result'))[:100]}）")
+    log(f"  輸出 {out['usage']['output_tokens']:,} tokens，{out.get('duration_ms', 0) / 1000:.0f} 秒")
+    return out["structured_output"]
+
+
+def otc_weak(feed):
+    """櫃買氣象偏弱時不進 B1：2017 到 2026 年的模擬交易，偏多時進場平均每筆 +0.44%，偏弱時 −0.14%。沒有氣象資料就不擋"""
+    return (feed.get("otc_regime") or {}).get("state") == "偏弱"
 
 
 def build_prompt(mode, ledger, reviews, wp_items, feed, journal_tail):
@@ -264,8 +257,7 @@ def build_prompt(mode, ledger, reviews, wp_items, feed, journal_tail):
     if mode == "full":
         parts += [
             "== 大盤過濾 ==", dump((feed.get("watchpool") or {}).get("gate")),
-            "櫃買氣象（櫃買指數 10 個交易日內漲過 3% 的機率，最近四個月不準，只供參考）：" + dump(feed.get("otc_regime")),
-            "", "== B1 準備池 ==", dump(wp_items),
+            "", "== B1 準備池 ==", "櫃買氣象偏弱，這次不進 B1" if otc_weak(feed) else dump(wp_items),
             "", "== 系統A 掃描結果（前 40 檔）==", dump(feed["latest_scan"]["results"][:40]), "",
             "進場規則：\n"
             "- B1 只能選 status 是「已觸發」、觸發日是這個交易日或前一個交易日的。進場價、停損、停利和到期日用準備池的，你填的不算\n"
@@ -391,15 +383,12 @@ def apply_decisions(decision, ledger, reviews, wp_items, scan_results, closes, m
     return exit_lines, entry_lines, warnings
 
 
-def render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, warnings):
-    mv_total = 0.0
+def render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, warnings, mv_total):
     hold_lines = []
     rev_by_sym = {r["symbol"]: r for r in reviews}
     for p in ledger["positions"]:
         r = rev_by_sym.get(p["symbol"], {})
         close = r.get("close")
-        mv = (close or p["entry_price"]) * p["shares"]
-        mv_total += mv
         if p.get("entry_date") == str(DAY):
             continue  # 當日新進場，已列在進場決策
         h = next((x for x in decision.get("holdings", []) if x.get("symbol") == p["symbol"]), {})
@@ -423,7 +412,17 @@ def render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, war
     lines.append(f"- 帳本：現金 {ledger['cash']:,.2f} / 持倉市值 {mv_total:,.2f} / "
                  f"累計已實現淨損益 {st.get('realized_pnl_net_twd', 0):+,.1f}"
                  f"（{st.get('wins',0)}勝{st.get('losses',0)}敗）")
-    return "\n".join(lines), mv_total
+    return "\n".join(lines)
+
+
+def status_lines(ledger, closes, mv_total):
+    """通知最後的持股和總資產"""
+    lines = ["持股：" + ("無" if not ledger["positions"] else "")]
+    for p in ledger["positions"]:
+        close = closes.get(p["symbol"]) or p["entry_price"]
+        lines.append(f"・{p['symbol']} {p.get('name', '')} {p['shares']} 股，收 {close}，{(close / p['entry_price'] - 1) * 100:+.1f}%（停損 {p.get('stop_loss')}）")
+    total, capital = ledger["cash"] + mv_total, ledger["meta"]["capital_twd"]
+    return [*lines, f"總資產 {total:,.0f} 元（現金 {ledger['cash']:,.0f}），比本金 {(total / capital - 1) * 100:+.1f}%"]
 
 
 def append_journal(text):
@@ -478,7 +477,7 @@ def main():
     mode = "full" if parse_dt(scan.get("scanned_at")) == DAY else "risk_only"
     if mode == "risk_only":
         log("⚠️ App 沒有這個交易日的掃描結果，只檢查持倉")
-    wp_items, scan_results = dedupe_watchpool(wp.get("results") or []), scan.get("results") or []
+    wp_items, scan_results = [] if otc_weak(feed) else dedupe_watchpool(wp.get("results") or []), scan.get("results") or []
     reviews = review_positions(ledger["positions"], closes)
     log(f"持倉 {len(reviews)} 檔、準備池 {len(wp_items)} 檔、系統A {len(scan_results)} 檔")
 
@@ -491,11 +490,11 @@ def main():
         mode, decision = "rules_only", rules_decision(reviews, problem)
 
     exit_lines, entry_lines, warnings = apply_decisions(decision, ledger, reviews, wp_items, scan_results, closes, mode)
-    entry_text, mv_total = render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, warnings)
+    mv_total = sum((closes.get(p["symbol"]) or p["entry_price"]) * p["shares"] for p in ledger["positions"])
+    entry_text = render_journal(mode, decision, ledger, reviews, exit_lines, entry_lines, warnings, mv_total)
     print(entry_text)
-    message = (f"📒 模擬投資人 {DAY:%m/%d}{'（試跑，不記帳）' if test else ''}\n{decision['summary']}\n"
-               + "".join(f"\n{x.replace('**', '')}" for x in [*exit_lines, *entry_lines]) + ("\n" if exit_lines or entry_lines else "")
-               + f"帳本：現金 {ledger['cash']:,.0f}／持倉市值 {mv_total:,.0f}／已實現 {ledger['stats'].get('realized_pnl_net_twd', 0):+,.0f}")
+    message = "\n".join([f"📒 模擬投資人 {DAY:%m/%d}{'（試跑，不記帳）' if test else ''}", decision["summary"], "",
+                         *(x.replace("**", "") for x in [*exit_lines, *entry_lines]), *status_lines(ledger, closes, mv_total)])
     if not test:
         append_journal(entry_text)
         ledger["state"].update(last_day=str(DAY), last_run=f"{NOW:%Y-%m-%d %H:%M} 處理 {DAY}（{mode}）：出場 {len(exit_lines)}、進場 {len(entry_lines)}")

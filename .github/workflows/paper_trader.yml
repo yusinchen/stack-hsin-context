@@ -29,13 +29,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astral-sh/setup-uv@v6
+      - name: Install Claude Code
+        run: npm install -g --silent @anthropic-ai/claude-code@2.1.358
 
       - name: Run paper trader
         env:
-          # Claude API 金鑰（Settings → Secrets and variables → Actions）。沒有的話只檢查停損、停利和到期
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: uv run scripts/paper_trader.py ${{ inputs.test && '--test' || '' }}
+          # 訂閱方案的憑證（在自己電腦執行 claude setup-token 產生，一年有效）或 API 金鑰，擇一。
+          # 存在 Settings → Secrets and variables → Actions。都沒有的話只檢查停損、停利和到期
+          CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.ANTHROPIC_API_KEY }}
+        run: python3 scripts/paper_trader.py ${{ inputs.test && '--test' || '' }}
 
       - name: Commit results
         run: |

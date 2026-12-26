@@ -1,6 +1,6 @@
 """
 本地驗證每日模擬交易：進出場、記帳、晚跑和重複執行。不連網路，也不會動到帳本。
-執行方式：uv run --with-requirements scripts/paper_trader.py scripts/test_paper_trader.py
+執行方式：python3 scripts/test_paper_trader.py
 """
 import contextlib
 import copy
@@ -10,10 +10,6 @@ import os
 import shutil
 import sys
 import tempfile
-from datetime import date
-
-import anthropic
-import httpx2
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -44,10 +40,10 @@ def entry(symbol, system, stop=0.0, low=0.0, high=0.0, amount=10000):
 
 
 CLOSES = {"1101": 28.0, "2330": 1080.0, "6488": 545.0, "2303": 50.0, "2002": 20.0, "4763": 52.0}
-FEED = {"latest_scan": {"scanned_at": "2026-12-28 15:06:16", "results": [{"symbol": "2303"}, {"symbol": "2002"}]}, "otc_regime": {"date": "2026-12-28", "prob": .3, "state": "偏弱"},
+FEED = {"latest_scan": {"scanned_at": "2026-12-28 15:06:16", "results": [{"symbol": "2303"}, {"symbol": "2002"}]}, "otc_regime": {"date": "2026-12-28", "prob": .6, "state": "偏多"},
         "watchpool": {"gate": {"pass": True}, "results": [pool("4763", 50.25, "已觸發"), pool("2606", 67.84, "候選")]}}
 app = {"closes": {"date": "2026-12-28", "closes": CLOSES}, "feed": FEED}
-sent, asked, reply = [], [], {}
+sent, reply = [], {}
 
 
 def app_request(path, body=None):
@@ -58,34 +54,41 @@ def app_request(path, body=None):
     return app["closes"]
 
 
-def claude(request):
-    """假的 Claude API：記下收到的內容，回覆 reply 裡設定的"""
-    asked.append(json.loads(request.content))
-    if "error" in reply:
-        status, kind, text = reply["error"]
-        return httpx2.Response(status, json={"type": "error", "error": {"type": kind, "message": text}})
-    return httpx2.Response(200, json={
-        "id": "m", "type": "message", "role": "assistant", "model": pt.MODEL, "stop_reason": reply.get("stop", "end_turn"), "stop_sequence": None,
-        "content": [{"type": "text", "text": json.dumps(reply["decision"], ensure_ascii=False)}], "usage": {"input_tokens": 20000, "output_tokens": 1500}})
+# 假的 claude 指令：記下收到的參數、憑證和題目，照 reply.json 回答
+os.mkdir("bin")
+with open("bin/claude", "w", encoding="utf-8") as f:
+    f.write(f"#!{sys.executable}\nimport json, os, sys\n"
+            "home = os.environ['HOME']\n"
+            "json.dump({'args': sys.argv[1:], 'env': sorted(os.environ), 'prompt': sys.stdin.read()}, open(home + '/asked.json', 'w'))\n"
+            "print(open(home + '/reply.json').read())\n")
+os.chmod("bin/claude", 0o755)
+os.environ.update(PATH=f"{work}/bin", HOME=work, SECRET="不能傳給 claude")      # PATH 只留這裡，不會跑到真的 claude
 
 
-real = anthropic.Anthropic
-anthropic.Anthropic = lambda api_key, max_retries: real(api_key=api_key, max_retries=0, http_client=httpx2.Client(transport=httpx2.MockTransport(claude)))
+def asked():
+    """最近一次問 Claude 的內容；沒有問就是 None"""
+    return json.load(open("asked.json", encoding="utf-8")) if os.path.exists("asked.json") else None
+
+
 pt.app_request = app_request
 pt.http_get = lambda url, **kw: json.dumps(app["feed"]) if "paper-feed" in url else "[]"
 os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] = "x"
 decide = lambda entries=(), holdings=(): {"gate_text": "偏空", "holdings": list(holdings), "entries": list(entries), "no_entry_reason_md": "" if entries else "沒有好機會", "summary": "摘要"}
 
 
-def run(positions=(), key="sk-ant-api03-x", args=(), last_day="2026-12-24", **state):
+def run(positions=(), key="sk-ant-oat01-x", args=(), last_day="2026-12-24", **state):
     """跑一次，回傳 (帳本, 日誌, 送出的通知)"""
     ledger = copy.deepcopy(LEDGER)
     ledger["positions"] = list(copy.deepcopy(positions))
     ledger["state"].update(last_day=last_day, **state)
     json.dump(ledger, open(pt.LEDGER_PATH, "w", encoding="utf-8"), ensure_ascii=False)
     open(pt.JOURNAL_PATH, "w", encoding="utf-8").write("以前的日誌\n")
-    os.environ["ANTHROPIC_API_KEY"], sys.argv = key, ["paper_trader.py", *args]
-    sent.clear(), asked.clear()
+    answer = {"is_error": False, "api_error_status": None, "result": "", "usage": {"output_tokens": 1500}, "structured_output": reply.get("decision")}
+    json.dump({**answer, **reply.get("raw", {})}, open("reply.json", "w", encoding="utf-8"), ensure_ascii=False)
+    os.environ["CLAUDE_TOKEN"], sys.argv = key, ["paper_trader.py", *args]
+    sent.clear()
+    if asked():
+        os.remove("asked.json")
     with contextlib.redirect_stdout(io.StringIO()) as out:
         pt.main()
     assert not key or key not in out.getvalue() + str(sent)     # 公開的 repo，紀錄裡不能有金鑰
@@ -96,13 +99,12 @@ def run(positions=(), key="sk-ant-api03-x", args=(), last_day="2026-12-24", **st
 POS = [held("1101", 30, 28.5, 33), held("6488", 500, 475, 540), held("2330", 1000, 950, 1100, "2026-12-28"), held("9999", 10, 9, 11)]
 ledger, journal, msgs = run(POS, key="")
 assert [(c["symbol"], c["exit_price"], c["exit_date"]) for c in ledger["closed_trades"]] == [("1101", 28.0, "2026-12-28"), ("6488", 545.0, "2026-12-28"), ("2330", 1080.0, "2026-12-28")]
-assert ledger["closed_trades"][0]["net_pnl_twd"] == 2800 - 20 - 8 - 3020 and [p["symbol"] for p in ledger["positions"]] == ["9999"] and not asked
-assert len(msgs) == 1 and msgs[0]["problem"] == "還沒有設定 Claude 金鑰" and msgs[0]["as_of"] == "2026-12-28" and "出場 1101" in msgs[0]["text"] and "### 2026/12/28（" in journal
-assert "不是 Claude API 金鑰" in run(key="sk-ant-oat01-x")[2][0]["problem"] and not asked
+assert ledger["closed_trades"][0]["net_pnl_twd"] == 2800 - 20 - 8 - 3020 and [p["symbol"] for p in ledger["positions"]] == ["9999"] and not asked()
+assert len(msgs) == 1 and msgs[0]["problem"] == "還沒有設定 Claude 的憑證" and msgs[0]["as_of"] == "2026-12-28" and "出場 1101" in msgs[0]["text"] and "### 2026/12/28（" in journal
 
 # ── 同一個交易日只處理一次；放假時收盤價停在上一個交易日，也不會重跑 ──
 ledger, journal, msgs = run(POS, last_day="2026-12-28")
-assert len(ledger["positions"]) == 4 and journal == "以前的日誌\n" and not msgs and not asked
+assert len(ledger["positions"]) == 4 and journal == "以前的日誌\n" and not msgs and not asked()
 
 # ── 進場：價格和劇本由程式決定，不合規則的擋下來 ──
 reply = {"decision": decide([entry("4763", "B1", amount=20000), entry("2606", "B1"), entry("2303", "A", 47, 55, 58), entry("2002", "A", 21, 25, 26), entry("1101", "A", 26, 33, 34), entry("2303", "A", 47, 55, 58)])}
@@ -113,9 +115,13 @@ assert ledger["cash"] == round(60000 - 398 * 50.25 - 28 - 200 * 50 - 20, 2) and 
 for text in ("2606 不是準備池裡已觸發的", "2002 的停損、停利和收盤價 20.0 對不上", "1101 不在系統A", "2303 已經持有"):
     assert text in journal, text
 assert msgs[0]["problem"] == "" and "進場 4763" in msgs[0]["text"]
-body, prompt = asked[0], asked[0]["messages"][0]["content"]
-assert body["model"] == pt.MODEL and body["output_config"]["format"]["type"] == "json_schema"
-assert "### 第 2 層 觸發價與劇本" in prompt and "偏弱" in prompt and "持有名單" not in prompt and "軟體架構" not in prompt and "2026-12-28，已經收盤" in prompt
+assert "・4763 股票4763 398 股，收 52.0，+3.5%（停損 47.7375）\n・2303 " in msgs[0]["text"] and msgs[0]["text"].endswith("總資產 60,648 元（現金 29,952），比本金 +102.2%"), msgs[0]["text"]
+args, prompt = asked()["args"], asked()["prompt"]
+assert args[:6] == ["-p", "--model", pt.MODEL, "--tools", "", "--output-format"] and json.loads(args[args.index("--json-schema") + 1]) == pt.DECISION
+assert "CLAUDE_CODE_OAUTH_TOKEN" in asked()["env"] and not {"SECRET", "CLAUDE_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"} & set(asked()["env"])
+assert "### 第 2 層 觸發價與劇本" in prompt and "持有名單" not in prompt and "軟體架構" not in prompt and "2026-12-28，已經收盤" in prompt
+run(key="sk-ant-api03-x")
+assert "ANTHROPIC_API_KEY" in asked()["env"] and "CLAUDE_CODE_OAUTH_TOKEN" not in asked()["env"]
 
 # ── Claude 決定出場或續抱；到期的一定出場 ──
 reply = {"decision": decide(holdings=[{"symbol": "1101", "action": "hold", "reason_md": "理由"}, {"symbol": "2330", "action": "hold", "reason_md": "想再等"}, {"symbol": "6488", "action": "exit", "reason_md": "停利"}])}
@@ -127,18 +133,27 @@ reply = {"decision": decide([entry("4763", "B1")])}
 assert not run(paused_until="2027-01-04")[0]["positions"] and run(paused_until="2026-12-20")[0]["positions"]
 app["feed"] = {**FEED, "latest_scan": {"scanned_at": "2026-12-29 09:31:00", "results": [{"symbol": "2303"}]}}
 ledger, journal, _ = run()
-assert not ledger["positions"] and "（只檢查持倉）" in journal and "準備池" not in asked[0]["messages"][0]["content"].split("== 注意 ==")[1]
+assert not ledger["positions"] and "（只檢查持倉）" in journal and "準備池" not in asked()["prompt"].split("== 注意 ==")[1]
+
+# ── 櫃買氣象偏弱：不進 B1，系統A 不受影響；沒有氣象資料時不擋 ──
+app["feed"] = {**FEED, "otc_regime": {"date": "2026-12-28", "prob": .3, "state": "偏弱"}}
+reply = {"decision": decide([entry("4763", "B1"), entry("2303", "A", 47, 55, 58)])}
+ledger, journal, _ = run()
+assert [p["symbol"] for p in ledger["positions"]] == ["2303"] and "櫃買氣象偏弱，這次不進 B1" in asked()["prompt"] and "4763 不是準備池裡已觸發的" in journal
+app["feed"] = {**FEED, "otc_regime": None}
+assert len(run()[0]["positions"]) == 2
 app["feed"] = FEED
 
 # ── Claude 出錯：改用規則，並說明原因 ──
-for bad, why in (({"error": (401, "authentication_error", "invalid x-api-key")}, "金鑰無效"),
-                 ({"error": (400, "invalid_request_error", "Your credit balance is too low to access the Anthropic API.")}, "額度用完"),
-                 ({"error": (529, "overloaded_error", "Overloaded")}, "HTTP 529"),
-                 ({"decision": {"gate_text": "少了其他欄位"}}, "讀不出來"),
-                 ({"decision": decide([entry("4763", "B1")]), "stop": "refusal"}, "沒有完整回答")):
+for bad, why in (({"raw": {"is_error": True, "api_error_status": 401, "result": "Failed to authenticate. API Error: 401 Invalid bearer token"}}, "憑證無效或過期"),
+                 ({"raw": {"is_error": True, "api_error_status": 429, "result": "You've hit your session limit"}}, "沒有完整回答（You've hit your session limit）"),
+                 ({"raw": {"result": "不想回答"}}, "沒有完整回答（不想回答）")):
     reply = bad
     ledger, journal, msgs = run(POS[:1])
     assert why in msgs[0]["problem"] and [c["symbol"] for c in ledger["closed_trades"]] == ["1101"] and not ledger["positions"], (why, msgs)
+os.rename("bin/claude", "bin/沒有安裝")
+assert "Claude Code 沒有正常執行（FileNotFoundError）" in run()[2][0]["problem"]
+os.rename("bin/沒有安裝", "bin/claude")
 
 # ── 試跑：完整跑一次但不記帳，處理過的交易日也可以 ──
 reply = {"decision": decide([entry("4763", "B1")])}
