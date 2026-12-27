@@ -29,9 +29,10 @@ def held(symbol, entry, stop, target, expiry="2027-01-08"):
             "buy_fee": 20, "total_cost": entry * 100 + 20, "stop_loss": stop, "take_profit_low": target, "take_profit_high": target * 1.02, "expiry_date": expiry, "note": ""}
 
 
-def pool(symbol, trigger, status):
-    return {"symbol": symbol, "name": f"股票{symbol}", "trigger_price": trigger, "stop_loss": trigger * .95, "take_profit_low": trigger * 1.08,
-            "take_profit_high": trigger * 1.1, "expire_date": "2027-01-12", "status": status, "updated_at": "2026-12-28 10:16:00"}
+def pool(symbol, trigger, price, at="2026-12-28 10:16:00", pushed=1):
+    """準備池的一檔。price 是突破當下的價格，沒有突破是 None；pushed 是 App 有沒有通知"""
+    return {"symbol": symbol, "name": f"股票{symbol}", "trigger_price": trigger, "stop_loss": trigger * .95, "take_profit_low": trigger * 1.08, "take_profit_high": trigger * 1.1,
+            "expire_date": "2027-01-12", "status": "已觸發" if price else "候選", "pushed": pushed if price else 0, "triggered_at": at if price else None, "triggered_price": price}
 
 
 def entry(symbol, system, stop=0.0, low=0.0, high=0.0, amount=10000):
@@ -41,7 +42,10 @@ def entry(symbol, system, stop=0.0, low=0.0, high=0.0, amount=10000):
 
 CLOSES = {"1101": 28.0, "2330": 1080.0, "6488": 545.0, "2303": 50.0, "2002": 20.0, "4763": 52.0}
 FEED = {"latest_scan": {"scanned_at": "2026-12-28 15:06:16", "results": [{"symbol": "2303"}, {"symbol": "2002"}]}, "otc_regime": {"date": "2026-12-28", "prob": .6, "state": "偏多"},
-        "watchpool": {"gate": {"pass": True}, "results": [pool("4763", 50.25, "已觸發"), pool("2606", 67.84, "候選")]}}
+        "watchpool": {"gate": {"pass": True}, "results": [
+            pool("4763", 50, 51), pool("2606", 67.84, None),                                  # 突破時已經比突破價貴；還沒突破
+            pool("1210", 60, 61, pushed=0), pool("1229", 60, 61, at="2026-12-24 10:00:00"),   # 不合條件、沒有通知；前一個交易日突破的
+            pool("1301", 40, 43.5)]}}                                                         # 突破時已經高過停利
 app = {"closes": {"date": "2026-12-28", "closes": CLOSES}, "feed": FEED}
 sent, reply = [], {}
 
@@ -107,19 +111,19 @@ ledger, journal, msgs = run(POS, last_day="2026-12-28")
 assert len(ledger["positions"]) == 4 and journal == "以前的日誌\n" and not msgs and not asked()
 
 # ── 進場：價格和劇本由程式決定，不合規則的擋下來 ──
-reply = {"decision": decide([entry("4763", "B1", amount=20000), entry("2606", "B1"), entry("2303", "A", 47, 55, 58), entry("2002", "A", 21, 25, 26), entry("1101", "A", 26, 33, 34), entry("2303", "A", 47, 55, 58)])}
+reply = {"decision": decide([entry("4763", "B1", amount=20000), *(entry(s, "B1") for s in ("2606", "1210", "1229", "1301")), entry("2303", "A", 47, 55, 58), entry("2002", "A", 21, 25, 26), entry("1101", "A", 26, 33, 34), entry("2303", "A", 47, 55, 58)])}
 ledger, journal, msgs = run()
 assert [(p["symbol"], p["name"], p["entry_price"], p["shares"], p["stop_loss"], p["expiry_date"], p["entry_date"]) for p in ledger["positions"]] == [
-    ("4763", "股票4763", 50.25, 398, 50.25 * .95, "2027-01-12", "2026-12-28"), ("2303", "亂寫的", 50.0, 200, 47.0, "2027-01-11", "2026-12-28")], ledger["positions"]
-assert ledger["cash"] == round(60000 - 398 * 50.25 - 28 - 200 * 50 - 20, 2) and ledger["state"]["last_day"] == "2026-12-28", ledger["cash"]
-for text in ("2606 不是準備池裡已觸發的", "2002 的停損、停利和收盤價 20.0 對不上", "1101 不在系統A", "2303 已經持有"):
+    ("4763", "股票4763", 51, 392, 47.5, "2027-01-12", "2026-12-28"), ("2303", "亂寫的", 50.0, 200, 47.0, "2027-01-11", "2026-12-28")], ledger["positions"]
+assert ledger["cash"] == round(60000 - 392 * 51 - 28 - 200 * 50 - 20, 2) and ledger["state"]["last_day"] == "2026-12-28", ledger["cash"]
+for text in ("2606 不是這個交易日有通知的突破", "1210 不是這個", "1229 不是這個", "1301 的停損、停利和進場價 43.5 對不上", "2002 的停損、停利和進場價 20.0 對不上", "1101 不在系統A", "2303 已經持有"):
     assert text in journal, text
 assert msgs[0]["problem"] == "" and "進場 4763" in msgs[0]["text"]
-assert "・4763 股票4763 398 股，收 52.0，+3.5%（停損 47.7375）\n・2303 " in msgs[0]["text"] and msgs[0]["text"].endswith("總資產 60,648 元（現金 29,952），比本金 +102.2%"), msgs[0]["text"]
+assert "・4763 股票4763 392 股，收 52.0，+2.0%（停損 47.5）\n・2303 " in msgs[0]["text"] and msgs[0]["text"].endswith("總資產 60,344 元（現金 29,960），比本金 +101.1%"), msgs[0]["text"]
 args, prompt = asked()["args"], asked()["prompt"]
 assert args[:6] == ["-p", "--model", pt.MODEL, "--tools", "", "--output-format"] and json.loads(args[args.index("--json-schema") + 1]) == pt.DECISION
 assert "CLAUDE_CODE_OAUTH_TOKEN" in asked()["env"] and not {"SECRET", "CLAUDE_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"} & set(asked()["env"])
-assert "### 第 2 層 觸發價與劇本" in prompt and "持有名單" not in prompt and "軟體架構" not in prompt and "2026-12-28，已經收盤" in prompt
+assert "4763" in prompt and not any(s in prompt for s in ("2606", "1210", "1229")) and "### 第 2 層 觸發價與劇本" in prompt and "持有名單" not in prompt and "軟體架構" not in prompt and "2026-12-28，已經收盤" in prompt
 run(key="sk-ant-api03-x")
 assert "ANTHROPIC_API_KEY" in asked()["env"] and "CLAUDE_CODE_OAUTH_TOKEN" not in asked()["env"]
 run(key='"sk-ant-oat01-ab\n  cd"\n')           # 貼上時多了引號、被換行切斷
@@ -136,15 +140,13 @@ reply = {"decision": decide([entry("4763", "B1")])}
 assert not run(paused_until="2027-01-04")[0]["positions"] and run(paused_until="2026-12-20")[0]["positions"]
 app["feed"] = {**FEED, "latest_scan": {"scanned_at": "2026-12-29 09:31:00", "results": [{"symbol": "2303"}]}}
 ledger, journal, _ = run()
-assert not ledger["positions"] and "（只檢查持倉）" in journal and "準備池" not in asked()["prompt"].split("== 注意 ==")[1]
+assert not ledger["positions"] and "（只檢查持倉）" in journal and "4763" not in asked()["prompt"]
 
-# ── 櫃買氣象偏弱：不進 B1，系統A 不受影響；沒有氣象資料時不擋 ──
-app["feed"] = {**FEED, "otc_regime": {"date": "2026-12-28", "prob": .3, "state": "偏弱"}}
+# ── 沒有符合條件的突破：不進 B1，系統A 不受影響 ──
+app["feed"] = {**FEED, "watchpool": {"gate": {"pass": True}, "results": [pool("4763", 50, 51, pushed=0)]}}
 reply = {"decision": decide([entry("4763", "B1"), entry("2303", "A", 47, 55, 58)])}
 ledger, journal, _ = run()
-assert [p["symbol"] for p in ledger["positions"]] == ["2303"] and "櫃買氣象偏弱，這次不進 B1" in asked()["prompt"] and "4763 不是準備池裡已觸發的" in journal
-app["feed"] = {**FEED, "otc_regime": None}
-assert len(run()[0]["positions"]) == 2
+assert [p["symbol"] for p in ledger["positions"]] == ["2303"] and "沒有，這次不進 B1" in asked()["prompt"] and "4763 不是這個交易日有通知的突破" in journal
 app["feed"] = FEED
 
 # ── Claude 出錯：改用規則，並說明原因 ──

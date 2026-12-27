@@ -129,16 +129,6 @@ def parse_dt(s):
     return None
 
 
-def dedupe_watchpool(items):
-    seen, out = set(), []
-    for it in items:
-        key = (it.get("symbol"), it.get("trigger_price"))
-        if key not in seen:
-            seen.add(key)
-            out.append(it)
-    return out
-
-
 def review_positions(positions, closes):
     out = []
     for p in positions:
@@ -239,9 +229,10 @@ def call_claude(prompt):
     return out["structured_output"]
 
 
-def otc_weak(feed):
-    """櫃買氣象偏弱時不進 B1：2017 到 2026 年的模擬交易，偏多時進場平均每筆 +0.44%，偏弱時 −0.14%。沒有氣象資料就不擋"""
-    return (feed.get("otc_regime") or {}).get("state") == "偏弱"
+def todays_breakouts(feed):
+    """B1 可以買的：這個交易日突破、而且 App 有通知的。通知的條件（櫃買氣象偏多、月營收年增超過 20%）由 App 判斷"""
+    pool = (feed.get("watchpool") or {}).get("results") or []
+    return [w for w in pool if w.get("pushed") and str(w.get("triggered_at"))[:10] == str(DAY)]
 
 
 def build_prompt(mode, ledger, reviews, wp_items, feed, journal_tail):
@@ -260,11 +251,11 @@ def build_prompt(mode, ledger, reviews, wp_items, feed, journal_tail):
     ]
     if mode == "full":
         parts += [
-            "== 大盤過濾 ==", dump((feed.get("watchpool") or {}).get("gate")),
-            "", "== B1 準備池 ==", "櫃買氣象偏弱，這次不進 B1" if otc_weak(feed) else dump(wp_items),
+            "== 大盤過濾和櫃買氣象 ==", dump({"gate": (feed.get("watchpool") or {}).get("gate"), "otc": feed.get("otc_regime")}),
+            "", "== B1：這個交易日的突破，櫃買氣象偏多而且月營收年增超過 20% 的 ==", dump(wp_items) if wp_items else "沒有，這次不進 B1",
             "", "== 系統A 掃描結果（前 40 檔）==", dump(feed["latest_scan"]["results"][:40]), "",
             "進場規則：\n"
-            "- B1 只能選 status 是「已觸發」、觸發日是這個交易日或前一個交易日的。進場價、停損、停利和到期日用準備池的，你填的不算\n"
+            "- B1 只能選上面列出的。進場價是突破當下的價格（triggered_price），停損、停利和到期日用準備池的，你填的不算\n"
             "- A 要三關卡都通過、看得懂，寧缺勿濫；進場價是當天收盤價，停損要低於它，停利要高於它\n"
             "- 不追高。空手不進場也可以，但要說明理由\n"
             "- 部位大小不設上限，單筆至少 7,000 元",
@@ -332,7 +323,6 @@ def apply_decisions(decision, ledger, reviews, wp_items, scan_results, closes, m
     held = {p["symbol"] for p in ledger["positions"]}
     for e in decision.get("entries", []):
         sym = e["symbol"].strip()
-        w = pool.get(sym) or {}
         if mode != "full":
             warnings.append(f"{sym} 這次只檢查持倉，不進場")
             continue
@@ -343,19 +333,20 @@ def apply_decisions(decision, ledger, reviews, wp_items, scan_results, closes, m
             warnings.append(f"{sym} 已經持有，不重複進場")
             continue
         if e["system"] == "B1":
-            if w.get("status") != "已觸發":
-                warnings.append(f"{sym} 不是準備池裡已觸發的股票，不進場")
+            if sym not in pool:
+                warnings.append(f"{sym} 不是這個交易日有通知的突破，不進場")
                 continue
-            price = w["trigger_price"]
+            w = pool[sym]
+            price = w["triggered_price"]
             e = {**e, "name": w["name"], "expiry_date": w["expire_date"], **{k: w[k] for k in ("stop_loss", "take_profit_low", "take_profit_high")}}
         else:
             price = closes.get(sym)
             if sym not in scan_syms or not price:
                 warnings.append(f"{sym} 不在系統A 的掃描結果，不進場")
                 continue
-            if not e["stop_loss"] < price < e["take_profit_low"] <= e["take_profit_high"]:
-                warnings.append(f"{sym} 的停損、停利和收盤價 {price} 對不上，不進場")
-                continue
+        if not e["stop_loss"] < price < e["take_profit_low"] <= e["take_profit_high"]:
+            warnings.append(f"{sym} 的停損、停利和進場價 {price} 對不上，不進場")
+            continue
         amount = _num(e.get("amount_twd")) or 0
         shares = math.floor(amount / price)
         if shares * price < 7000:
@@ -477,13 +468,13 @@ def main():
         journal_tail = f.read()
 
     feed = fetch_feed() or {}
-    scan, wp = feed.get("latest_scan") or {}, feed.get("watchpool") or {}
+    scan = feed.get("latest_scan") or {}
     mode = "full" if parse_dt(scan.get("scanned_at")) == DAY or test else "risk_only"       # 試跑一定會做進場判斷，掃描不是當天的也沒關係
     if mode == "risk_only":
         log("⚠️ App 沒有這個交易日的掃描結果，只檢查持倉")
-    wp_items, scan_results = [] if otc_weak(feed) else dedupe_watchpool(wp.get("results") or []), scan.get("results") or []
+    wp_items, scan_results = todays_breakouts(feed), scan.get("results") or []
     reviews = review_positions(ledger["positions"], closes)
-    log(f"持倉 {len(reviews)} 檔、準備池 {len(wp_items)} 檔、系統A {len(scan_results)} 檔")
+    log(f"持倉 {len(reviews)} 檔、可以買的突破 {len(wp_items)} 檔、系統A {len(scan_results)} 檔")
 
     problem = ""
     try:
