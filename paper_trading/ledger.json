@@ -93,8 +93,8 @@
   },
   "state": {
     "paused_until": null,
-    "last_run": "2026-12-30 15:40 處理 2026-12-30（full）：出場 0、進場 1",
+    "last_run": "2026-12-31 15:40 處理 2026-12-31（full）：出場 0、進場 0",
     "waiting_deploy": false,
-    "last_day": "2026-12-30"
+    "last_day": "2026-12-31"
   }
 }
